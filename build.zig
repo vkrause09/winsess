@@ -10,10 +10,18 @@ pub fn build(b: *std.Build) void {
         .optimize = optimize,
     });
 
+    if (target.result.os.tag == .windows) {
+        root.addWin32ResourceFile(.{
+            .file = b.path("src/resources.rc"),
+        });
+    }
+
     const exe = b.addExecutable(.{
         .name = "winsess",
         .root_module = root,
     });
+
+
     b.installArtifact(exe);
 
     const run = b.addRunArtifact(exe);

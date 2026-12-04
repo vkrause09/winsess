@@ -284,6 +284,13 @@ pub const Session = struct {
                 continue;
             }
 
+            // Handle number keys directly using their virtual key codes.
+            if (vk >= '1' and vk <= '9') {
+                const b: u8 = @intCast(vk);
+                try self.handleKey(.{ .code = b }, b);
+                continue;
+            }
+
             const ch = ke.uChar.UnicodeChar;
             if (ch == 0 or ch > 127) continue;
 
@@ -295,6 +302,29 @@ pub const Session = struct {
     fn handleKey(self: *Session, key: config.Key, raw: u8) !void {
         if (self.prefix_armed) {
             self.prefix_armed = false;
+
+            if (key.code >= '1' and key.code <= '9' and !key.ctrl and !key.alt) {
+                const pane_id: layout.PaneId = @intCast(key.code - '0');
+
+                // Check every tab for the requested pane.
+                for (self.tabs.items, 0..) |*tab, tab_index| {
+                    var ids: std.ArrayList(layout.PaneId) = .empty;
+                    defer ids.deinit(self.gpa);
+
+                    try tab.tree.collectPanes(&ids);
+
+                    for (ids.items) |id| {
+                        if (id == pane_id) {
+                            tab.focused = id;
+                            self.active = tab_index;
+                            self.dirty = true;
+                            return;
+                        }
+                    }
+                }
+
+                return;
+            }
 
             if (self.cfg.lookup(key)) |action| {
                 try self.dispatch(action);
@@ -470,44 +500,18 @@ pub const Session = struct {
 
     fn render(self: *Session) !void {
         const size = winapi.consoleSize();
+
+        if (self.tabs.items.len == 0) {
+            winapi.writeHost("\x1b[H\x1b[J\x1b[?25l");
+            return;
+        }
+
         var out: std.ArrayList(u8) = .empty;
         defer out.deinit(self.gpa);
+
         try out.appendSlice(self.gpa, "\x1b[H\x1b[J");
         const tab = &self.tabs.items[self.active];
 
-        if (self.tabs.items.len == 0) {
-            var cursor_drawn = false;
-
-            for (tab.tree.leaf_rects.items) |e| {
-                if (e.id != tab.focused) continue;
-
-                if (self.findPane(e.id)) |p| {
-                    if (p.screen.cursor_visible) {
-                        const cx = @min(p.screen.cx, p.screen.cols -| 1);
-                        const cy = @min(p.screen.cy, p.screen.rows -| 1);
-
-                        const terminal_x = e.rect.x + @as(i16, @intCast(cx)) + 2;
-                        const terminal_y = e.rect.y + @as(i16, @intCast(cy)) + 2;
-
-                        try out.print(
-                            self.gpa,
-                            "\x1b[{d};{d}H\x1b[?25h",
-                            .{ terminal_y, terminal_x },
-                        );
-
-                        cursor_drawn = true;
-                    }
-                }
-
-                break;
-            }
-
-            if (!cursor_drawn) {
-                try out.appendSlice(self.gpa, "\x1b[?25l");
-            }
-            winapi.writeHost(out.items);
-            return;
-        }
         for (tab.tree.leaf_rects.items) |e| {
             const focused = e.id == tab.focused;
             try drawBorder(&out, self.gpa, e.rect, focused, e.id);
@@ -516,7 +520,6 @@ pub const Session = struct {
             }
         }
 
-        // Tab / status bar
         // Tab / status bar
         try out.print(self.gpa, "\x1b[{d};1H\x1b[7m", .{size.Y});
         for (self.tabs.items, 0..) |t, i| {
