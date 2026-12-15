@@ -4,3 +4,5 @@ zig-pkg/
 zig-out/*
 .zig-cache/*
 *.o
+to_do.md
+personal_keys.conf
