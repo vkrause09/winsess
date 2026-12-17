@@ -1,0 +1,7 @@
+# Preserve Windows native line endings (CRLF) for Zig source files on Windows worktrees
+*.zig text eol=crlf
+
+# Keep LF for config and dependency files to avoid conflicts with other tools
+.gitignore text eol=lf
+.zigenv* text eol=lf
+build.zig build.zig.zon text eol=lf
