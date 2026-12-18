@@ -121,6 +121,8 @@ pub const Session = struct {
     layout_cache_borders: layout.BorderMode = .dividers,
     mouse_buttons: windows.DWORD = 0,
     focus_pane: layout.PaneId = 0,
+    // Last bracketed-paste state forwarded to the host terminal (?2004).
+    host_bracketed_paste: bool = false,
     host_focused: bool = true,
     console_owned: bool = false,
 
@@ -191,6 +193,7 @@ pub const Session = struct {
             try self.pollInput();
             self.flushInput();
             self.syncFocus();
+            self.syncHostModes();
         }
         winapi.writeHost("\x1b[0m\x1b[?25h");
     }
@@ -274,11 +277,12 @@ pub const Session = struct {
 
         self.saved_title = winapi.getConsoleTitle(self.gpa);
         winapi.setConsoleTitle(self.gpa, "winsess");
-        winapi.writeHost("\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h");
+        winapi.writeHost("\x1b[?1049h\x1b[0m\x1b[2J\x1b[H\x1b[?25l\x1b[?1000h\x1b[?1002h\x1b[?1006h\x1b[?2004l");
     }
 
     fn restoreConsole(self: *Session) void {
-        winapi.writeHost("\x1b[0m\x1b[?25h\x1b[0 q\x1b[?7h\x1b[?2026l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l");
+        winapi.writeHost("\x1b[0m\x1b[?25h\x1b[0 q\x1b[?7h\x1b[?2026l\x1b[?2004l\x1b[?1000l\x1b[?1002l\x1b[?1003l\x1b[?1006l\x1b[?1049l");
+        self.host_bracketed_paste = false;
         _ = winapi.SetConsoleMode(self.hin, self.old_in);
         _ = winapi.SetConsoleMode(self.hout, self.old_out);
         if (self.saved_title) |title| {
@@ -521,186 +525,224 @@ pub const Session = struct {
         if (w != winapi.WAIT_OBJECT_0) return;
 
         var recs: [64]winapi.INPUT_RECORD = undefined;
-        var n: windows.DWORD = 0;
-        if (!winapi.winOk(winapi.ReadConsoleInputW(self.hin, &recs, recs.len, &n))) return;
+        var paste_open = false;
 
-        var i: windows.DWORD = 0;
-        while (i < n) : (i += 1) {
-            const r = recs[i];
+        while (true) {
+            var n: windows.DWORD = 0;
+            if (!winapi.winOk(winapi.ReadConsoleInputW(self.hin, &recs, recs.len, &n))) break;
+            if (n == 0) break;
 
-            if (r.EventType == winapi.WINDOW_BUFFER_SIZE_EVENT) {
-                self.dirty = true;
-                continue;
+            // Clipboard pastes arrive as a burst of synthesized key events.
+            // conhost strips ESC[200~/ESC[201~ before ReadConsoleInputW sees
+            // them, so re-wrap the burst for children that enabled ?2004.
+            if (!paste_open and isPasteBurst(recs[0..n]) and
+                !self.picker_open and !self.prefix_armed)
+            {
+                if (self.focusedPane()) |p| {
+                    if (p.screen.bracketed_paste and !p.exited) {
+                        self.queueInput("\x1b[200~");
+                        paste_open = true;
+                    }
+                }
             }
 
-            if (r.EventType == winapi.MOUSE_EVENT) {
-                try self.handleMouse(r.Event.MouseEvent);
-                continue;
-            }
+            var i: windows.DWORD = 0;
+            while (i < n) : (i += 1) {
+                const r = recs[i];
 
-            if (r.EventType == winapi.FOCUS_EVENT) {
-                const now_focused = winapi.winOk(r.Event.FocusEvent.bSetFocus);
-                if (now_focused != self.host_focused) {
-                    self.host_focused = now_focused;
-                    if (self.focusedPane()) |p| {
-                        if (p.screen.focus_events and !p.exited) {
-                            p.pty.write(if (now_focused) "\x1b[I" else "\x1b[O");
+                if (r.EventType == winapi.WINDOW_BUFFER_SIZE_EVENT) {
+                    self.dirty = true;
+                    continue;
+                }
+
+                if (r.EventType == winapi.MOUSE_EVENT) {
+                    try self.handleMouse(r.Event.MouseEvent);
+                    continue;
+                }
+
+                if (r.EventType == winapi.FOCUS_EVENT) {
+                    const now_focused = winapi.winOk(r.Event.FocusEvent.bSetFocus);
+                    if (now_focused != self.host_focused) {
+                        self.host_focused = now_focused;
+                        if (self.focusedPane()) |p| {
+                            if (p.screen.focus_events and !p.exited) {
+                                p.pty.write(if (now_focused) "\x1b[I" else "\x1b[O");
+                            }
                         }
                     }
+                    continue;
                 }
-                continue;
-            }
 
-            if (r.EventType != winapi.KEY_EVENT) continue;
+                if (r.EventType != winapi.KEY_EVENT) continue;
 
-            const ke = r.Event.KeyEvent;
-            if (!winapi.winOk(ke.bKeyDown)) continue;
+                const ke = r.Event.KeyEvent;
+                if (!winapi.winOk(ke.bKeyDown)) continue;
 
-            const vk = ke.wVirtualKeyCode;
-            const ch16 = ke.uChar.UnicodeChar;
-            const state = ke.dwControlKeyState;
-            var repeat: u16 = ke.wRepeatCount;
-            if (repeat == 0) repeat = 1;
-            if (repeat > 64) repeat = 64;
+                const vk = ke.wVirtualKeyCode;
+                const ch16 = ke.uChar.UnicodeChar;
+                const state = ke.dwControlKeyState;
+                var repeat: u16 = ke.wRepeatCount;
+                if (repeat == 0) repeat = 1;
+                if (repeat > 64) repeat = 64;
 
-            const shift = (state & 0x0010) != 0;
-            const right_alt = (state & 0x0001) != 0;
-            const ctrl = (state & 0x000c) != 0;
-            const alt_raw = (state & 0x0003) != 0;
+                const shift = (state & 0x0010) != 0;
+                const right_alt = (state & 0x0001) != 0;
+                const ctrl = (state & 0x000c) != 0;
+                const alt_raw = (state & 0x0003) != 0;
 
-            // AltGr arrives as Ctrl+Alt; if it produced a printable character it is
-            // a text modifier, not a control chord.
-            const altgr = alt_raw and ctrl and
-                (right_alt or (ch16 >= 0x20 and ch16 != 0x7f));
-            const ctrl_eff = ctrl and !altgr;
-            const alt_eff = alt_raw and !altgr;
+                // AltGr arrives as Ctrl+Alt; if it produced a printable character it is
+                // a text modifier, not a control chord.
+                const altgr = alt_raw and ctrl and
+                    (right_alt or (ch16 >= 0x20 and ch16 != 0x7f));
+                const ctrl_eff = ctrl and !altgr;
+                const alt_eff = alt_raw and !altgr;
 
-            // UTF-16 surrogate pair from Unicode/IME input.
-            if (ch16 >= 0xd800 and ch16 <= 0xdbff) {
-                self.high_surrogate = ch16;
-                continue;
-            }
-            if (ch16 >= 0xdc00 and ch16 <= 0xdfff) {
-                var cp: u21 = 0xfffd;
-                if (self.high_surrogate != 0) {
-                    const hi: u21 = self.high_surrogate - 0xd800;
-                    const lo: u21 = ch16 - 0xdc00;
-                    cp = 0x10000 + (hi << 10) + lo;
+                // UTF-16 surrogate pair from Unicode/IME input.
+                if (ch16 >= 0xd800 and ch16 <= 0xdbff) {
+                    self.high_surrogate = ch16;
+                    continue;
                 }
-                self.high_surrogate = 0;
-                var tmp: [4]u8 = undefined;
-                const len = std.unicode.utf8Encode(cp, &tmp) catch continue;
-                try self.emitKey(.{ .code = 0, .alt = alt_eff and !ctrl_eff }, tmp[0..len], repeat);
-                continue;
-            }
-            if (self.high_surrogate != 0) {
-                // An unpaired high surrogate; emit a replacement and process this key.
-                self.high_surrogate = 0;
-                try self.emitKey(.{ .code = 0 }, "\u{fffd}", 1);
-            }
-
-            // Standalone Alt (AltGr is reported as Ctrl+Alt).
-            if ((vk == 0x12 or vk == 0xA4 or vk == 0xA5) and ch16 == 0 and !ctrl) {
-                try self.emitKey(.{ .alt = true, .code = 0 }, "", repeat);
-                continue;
-            }
-
-            // Escape.
-            if (vk == 0x1b) {
-                if (ctrl_eff) {
-                    try self.emitKey(.{ .ctrl = true, .alt = alt_eff, .code = 0x1b }, "\x1b", repeat);
-                } else {
-                    try self.emitKey(.{ .alt = alt_eff, .code = 0x1b }, if (alt_eff) "\x1b\x1b" else "\x1b", repeat);
-                }
-                continue;
-            }
-
-            // Enter.
-            if (vk == 0x0d) {
-                try self.emitKey(.{ .alt = alt_eff, .code = '\r' }, if (alt_eff) "\x1b\r" else "\r", repeat);
-                continue;
-            }
-
-            // Tab (Shift+Tab is the standard back-tab sequence).
-            if (vk == 0x09) {
-                if (shift) {
-                    const mod: u8 = 1 + @as(u8, if (alt_eff) 2 else 0) + @as(u8, if (ctrl_eff) 4 else 0);
-                    if (mod == 2) {
-                        try self.emitKey(.{ .code = special_key }, "\x1b[Z", repeat);
-                    } else {
-                        var buf: [16]u8 = undefined;
-                        const seq = std.fmt.bufPrint(&buf, "\x1b[1;{d}Z", .{mod}) catch continue;
-                        try self.emitKey(.{ .ctrl = ctrl_eff, .alt = alt_eff, .code = special_key }, seq, repeat);
+                if (ch16 >= 0xdc00 and ch16 <= 0xdfff) {
+                    var cp: u21 = 0xfffd;
+                    if (self.high_surrogate != 0) {
+                        const hi: u21 = self.high_surrogate - 0xd800;
+                        const lo: u21 = ch16 - 0xdc00;
+                        cp = 0x10000 + (hi << 10) + lo;
                     }
-                } else {
-                    try self.emitKey(.{ .alt = alt_eff, .code = '\t' }, if (alt_eff) "\x1b\t" else "\t", repeat);
+                    self.high_surrogate = 0;
+                    var tmp: [4]u8 = undefined;
+                    const len = std.unicode.utf8Encode(cp, &tmp) catch continue;
+                    try self.emitKey(.{ .code = 0, .alt = alt_eff and !ctrl_eff }, tmp[0..len], repeat);
+                    continue;
                 }
-                continue;
-            }
+                if (self.high_surrogate != 0) {
+                    // An unpaired high surrogate; emit a replacement and process this key.
+                    self.high_surrogate = 0;
+                    try self.emitKey(.{ .code = 0 }, "\u{fffd}", 1);
+                }
 
-            // Backspace sends DEL (Ctrl+Backspace sends BS).
-            if (vk == 0x08) {
-                const seq: []const u8 = if (alt_eff)
-                    (if (ctrl_eff) "\x1b\x08" else "\x1b\x7f")
-                else if (ctrl_eff) "\x08" else "\x7f";
-                try self.emitKey(.{ .ctrl = ctrl_eff, .alt = alt_eff, .code = 0x7f }, seq, repeat);
-                continue;
-            }
+                // Standalone Alt (AltGr is reported as Ctrl+Alt).
+                if ((vk == 0x12 or vk == 0xA4 or vk == 0xA5) and ch16 == 0 and !ctrl) {
+                    try self.emitKey(.{ .alt = true, .code = 0 }, "", repeat);
+                    continue;
+                }
 
-            // Ctrl+letter and other control chords.
-            if (ctrl_eff) {
-                if (ctrlByte(vk, ch16)) |b| {
-                    const code: u8 = if (b >= 1 and b <= 26)
-                        'a' + (b - 1)
-                    else if (b == 0)
-                        ' '
-                    else
-                        special_key;
-                    if (alt_eff) {
-                        var buf: [2]u8 = .{ 0x1b, b };
-                        try self.emitKey(.{ .ctrl = true, .alt = true, .code = code }, &buf, repeat);
+                // Escape.
+                if (vk == 0x1b) {
+                    if (ctrl_eff) {
+                        try self.emitKey(.{ .ctrl = true, .alt = alt_eff, .code = 0x1b }, "\x1b", repeat);
                     } else {
-                        var buf: [1]u8 = .{b};
-                        try self.emitKey(.{ .ctrl = true, .code = code }, &buf, repeat);
+                        try self.emitKey(.{ .alt = alt_eff, .code = 0x1b }, if (alt_eff) "\x1b\x1b" else "\x1b", repeat);
+                    }
+                    continue;
+                }
+
+                // Enter.
+                if (vk == 0x0d) {
+                    try self.emitKey(.{ .alt = alt_eff, .code = '\r' }, if (alt_eff) "\x1b\r" else "\r", repeat);
+                    continue;
+                }
+
+                // Tab (Shift+Tab is the standard back-tab sequence).
+                if (vk == 0x09) {
+                    if (shift) {
+                        const mod: u8 = 1 + @as(u8, if (alt_eff) 2 else 0) + @as(u8, if (ctrl_eff) 4 else 0);
+                        if (mod == 2) {
+                            try self.emitKey(.{ .code = special_key }, "\x1b[Z", repeat);
+                        } else {
+                            var buf: [16]u8 = undefined;
+                            const seq = std.fmt.bufPrint(&buf, "\x1b[1;{d}Z", .{mod}) catch continue;
+                            try self.emitKey(.{ .ctrl = ctrl_eff, .alt = alt_eff, .code = special_key }, seq, repeat);
+                        }
+                    } else {
+                        try self.emitKey(.{ .alt = alt_eff, .code = '\t' }, if (alt_eff) "\x1b\t" else "\t", repeat);
+                    }
+                    continue;
+                }
+
+                // Backspace sends DEL (Ctrl+Backspace sends BS).
+                if (vk == 0x08) {
+                    const seq: []const u8 = if (alt_eff)
+                        (if (ctrl_eff) "\x1b\x08" else "\x1b\x7f")
+                    else if (ctrl_eff) "\x08" else "\x7f";
+                    try self.emitKey(.{ .ctrl = ctrl_eff, .alt = alt_eff, .code = 0x7f }, seq, repeat);
+                    continue;
+                }
+
+                // Ctrl+letter and other control chords.
+                if (ctrl_eff) {
+                    if (ctrlByte(vk, ch16)) |b| {
+                        const code: u8 = if (b >= 1 and b <= 26)
+                            'a' + (b - 1)
+                        else if (b == 0)
+                            ' '
+                        else
+                            special_key;
+                        if (alt_eff) {
+                            var buf: [2]u8 = .{ 0x1b, b };
+                            try self.emitKey(.{ .ctrl = true, .alt = true, .code = code }, &buf, repeat);
+                        } else {
+                            var buf: [1]u8 = .{b};
+                            try self.emitKey(.{ .ctrl = true, .code = code }, &buf, repeat);
+                        }
+                        continue;
+                    }
+                }
+
+                // Navigation, editing, and function keys.
+                var special_vk = vk;
+                if (ch16 == 0) special_vk = numpadToSpecial(vk);
+                if (isSpecial(special_vk)) {
+                    const mod: u8 = 1 +
+                        @as(u8, if (shift) 1 else 0) +
+                        @as(u8, if (alt_eff) 2 else 0) +
+                        @as(u8, if (ctrl_eff) 4 else 0);
+                    const app_cursor = if (self.focusedPane()) |p| p.screen.app_cursor else false;
+                    try self.emitSpecial(special_vk, mod, app_cursor, .{
+                        .ctrl = ctrl_eff,
+                        .alt = alt_eff,
+                        .code = special_key,
+                    }, repeat);
+                    continue;
+                }
+
+                // Control characters that arrive without a virtual key (e.g. ESC in
+                // bracketed-paste markers or pasted LF) are forwarded verbatim.
+                if (ch16 != 0 and ch16 < 0x20 and !ctrl_eff and !alt_eff) {
+                    const b: u8 = @intCast(ch16);
+                    try self.emitKey(.{ .code = b }, &[_]u8{b}, repeat);
+                    continue;
+                }
+                if (ch16 == 0x7f and vk == 0 and !ctrl_eff and !alt_eff) {
+                    try self.emitKey(.{ .code = 0x7f }, &[_]u8{0x7f}, repeat);
+                    continue;
+                }
+
+                // Printable text (including Unicode and shifted symbols).
+                if (ch16 >= 0x20 and ch16 != 0x7f and !ctrl_eff) {
+                    var tmp: [4]u8 = undefined;
+                    const cp: u21 = ch16;
+                    const len = std.unicode.utf8Encode(cp, &tmp) catch continue;
+                    const code: u8 = if (ch16 < 0x80) std.ascii.toLower(@intCast(ch16)) else 0;
+                    if (alt_eff) {
+                        var buf: [5]u8 = undefined;
+                        buf[0] = 0x1b;
+                        @memcpy(buf[1..][0..len], tmp[0..len]);
+                        try self.emitKey(.{ .alt = true, .code = code }, buf[0 .. 1 + len], repeat);
+                    } else {
+                        try self.emitKey(.{ .code = code }, tmp[0..len], repeat);
                     }
                     continue;
                 }
             }
 
-            // Navigation, editing, and function keys.
-            var special_vk = vk;
-            if (ch16 == 0) special_vk = numpadToSpecial(vk);
-            if (isSpecial(special_vk)) {
-                const mod: u8 = 1 +
-                    @as(u8, if (shift) 1 else 0) +
-                    @as(u8, if (alt_eff) 2 else 0) +
-                    @as(u8, if (ctrl_eff) 4 else 0);
-                const app_cursor = if (self.focusedPane()) |p| p.screen.app_cursor else false;
-                try self.emitSpecial(special_vk, mod, app_cursor, .{
-                    .ctrl = ctrl_eff,
-                    .alt = alt_eff,
-                    .code = special_key,
-                }, repeat);
-                continue;
-            }
-
-            // Printable text (including Unicode and shifted symbols).
-            if (ch16 >= 0x20 and ch16 != 0x7f and !ctrl_eff) {
-                var tmp: [4]u8 = undefined;
-                const cp: u21 = ch16;
-                const len = std.unicode.utf8Encode(cp, &tmp) catch continue;
-                const code: u8 = if (ch16 < 0x80) std.ascii.toLower(@intCast(ch16)) else 0;
-                if (alt_eff) {
-                    var buf: [5]u8 = undefined;
-                    buf[0] = 0x1b;
-                    @memcpy(buf[1..][0..len], tmp[0..len]);
-                    try self.emitKey(.{ .alt = true, .code = code }, buf[0 .. 1 + len], repeat);
-                } else {
-                    try self.emitKey(.{ .code = code }, tmp[0..len], repeat);
-                }
-                continue;
-            }
+            // Drain records already queued by the same paste burst so the
+            // closing marker is not emitted mid-paste. A short grace wait
+            // bridges host-side streaming of large clipboards.
+            if (winapi.WaitForSingleObject(self.hin, if (paste_open) 5 else 0) != winapi.WAIT_OBJECT_0) break;
         }
+
+        if (paste_open) self.queueInput("\x1b[201~");
     }
 
     fn focusedPane(self: *Session) ?*Pane {
@@ -896,6 +938,18 @@ pub const Session = struct {
                 if (p.screen.focus_events and !p.exited) p.pty.write("\x1b[I");
             }
         }
+    }
+
+    /// Mirror the focused pane's bracketed-paste state to the host terminal.
+    /// Without this the host pastes raw characters, which reach the child as
+    /// ordinary keystrokes: editors like Neovim then run auto-indent on every
+    /// newline and compound the pasted indentation.
+    fn syncHostModes(self: *Session) void {
+        var want = false;
+        if (self.focusedPane()) |p| want = p.screen.bracketed_paste and !p.exited;
+        if (want == self.host_bracketed_paste) return;
+        self.host_bracketed_paste = want;
+        winapi.writeHost(if (want) "\x1b[?2004h" else "\x1b[?2004l");
     }
 
     fn emitKey(self: *Session, key: config.Key, bytes: []const u8, repeat: u16) !void {
@@ -2094,6 +2148,19 @@ fn emitCanvasRow(out: *std.ArrayList(u8), gpa: std.mem.Allocator, canvas: *const
 
 const special_key: u8 = 0xff;
 
+/// A single console read containing two or more key-down events is a
+/// host-injected clipboard paste, not physical typing.
+pub fn isPasteBurst(records: []const winapi.INPUT_RECORD) bool {
+    var downs: usize = 0;
+    for (records) |r| {
+        if (r.EventType == winapi.KEY_EVENT and winapi.winOk(r.Event.KeyEvent.bKeyDown)) {
+            downs += 1;
+            if (downs >= 2) return true;
+        }
+    }
+    return false;
+}
+
 fn isSpecial(vk: u16) bool {
     return switch (vk) {
         0x21...0x28, 0x2d, 0x2e, 0x70...0x7b => true,
@@ -2174,8 +2241,8 @@ fn appendStyle(out: *std.ArrayList(u8), gpa: std.mem.Allocator, st: Style) !void
     if (st.attrs.hidden) try out.appendSlice(gpa, ";8");
     if (st.attrs.strike) try out.appendSlice(gpa, ";9");
     try out.append(gpa, 'm');
-    try appendColor(out, gpa, st.fg, true);
-    try appendColor(out, gpa, st.bg, false);
+    try appendColor(out, gpa, st.fg, true); // Normalize before output
+    try appendColor(out, gpa, st.bg, false); // Normalize before output
 }
 
 fn appendColor(out: *std.ArrayList(u8), gpa: std.mem.Allocator, c: vt.Color, is_fg: bool) !void {

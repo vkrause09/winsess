@@ -382,15 +382,22 @@ pub const Screen = struct {
         return &self.cells[@as(usize, y) * self.cols + x];
     }
 
+    /// Blank cell used by erase operations. Terminals with background-color
+    /// erase (BCE) fill erased cells with the current SGR background color.
+    fn blank(self: *const Screen) Cell {
+        return .{ .bg = self.bg };
+    }
+
     fn clearCell(self: *Screen, x: u16, y: u16) void {
         if (x >= self.cols or y >= self.rows) return;
         const c = self.at(x, y);
+        const b = self.blank();
         if (c.width == 0) {
-            if (x > 0) self.at(x - 1, y).* = .{};
+            if (x > 0) self.at(x - 1, y).* = b;
         } else if (c.width == 2) {
-            if (x + 1 < self.cols) self.at(x + 1, y).* = .{};
+            if (x + 1 < self.cols) self.at(x + 1, y).* = b;
         }
-        c.* = .{};
+        c.* = b;
     }
 
     fn clearRange(self: *Screen, y: u16, start: u16, end: u16) void {
@@ -399,12 +406,13 @@ pub const Screen = struct {
         const stop = @min(end, self.cols);
         if (x >= stop) return;
         const row = self.rowAt(y);
+        const b = self.blank();
         // Wide-pair boundary fixups (same neighbours clearCell would clear):
         // a continuation at `x` clears its base at x-1; a wide base at
         // stop-1 clears its continuation at stop.
-        if (row[x].width == 0 and x > 0) row[x - 1] = .{};
-        if (row[stop - 1].width == 2 and stop < self.cols) row[stop] = .{};
-        @memset(row[x..stop], .{});
+        if (row[x].width == 0 and x > 0) row[x - 1] = b;
+        if (row[stop - 1].width == 2 and stop < self.cols) row[stop] = b;
+        @memset(row[x..stop], b);
     }
 
     fn put(self: *Screen, ch: u21) void {
@@ -528,7 +536,7 @@ pub const Screen = struct {
         const cols = @as(usize, self.cols);
         // One flat move for the whole region instead of copy-per-row-per-line.
         @memmove(self.cells[top * cols .. (bottom - count + 1) * cols], self.cells[(top + count) * cols .. (bottom + 1) * cols]);
-        @memset(self.cells[(bottom - count + 1) * cols .. (bottom + 1) * cols], .{});
+        @memset(self.cells[(bottom - count + 1) * cols .. (bottom + 1) * cols], self.blank());
     }
 
     fn scrollRegionDown(self: *Screen, n: u16) void {
@@ -540,7 +548,7 @@ pub const Screen = struct {
         if (count == 0) return;
         const cols = @as(usize, self.cols);
         @memmove(self.cells[(top + count) * cols .. (bottom + 1) * cols], self.cells[top * cols .. (bottom - count + 1) * cols]);
-        @memset(self.cells[top * cols .. (top + count) * cols], .{});
+        @memset(self.cells[top * cols .. (top + count) * cols], self.blank());
     }
 
     fn eraseDisplay(self: *Screen, mode: u16) void {
@@ -556,7 +564,7 @@ pub const Screen = struct {
                 while (y < self.cy) : (y += 1) self.clearRange(y, 0, self.cols);
                 self.clearRange(self.cy, 0, self.cx +| 1);
             },
-            2, 3 => @memset(self.cells, .{}),
+            2, 3 => @memset(self.cells, self.blank()),
             else => {},
         }
     }
@@ -605,7 +613,7 @@ pub const Screen = struct {
         const bottom = @as(usize, self.scroll_bottom);
         const nn = @as(usize, n);
         @memmove(self.cells[(cy + nn) * cols .. (bottom + 1) * cols], self.cells[cy * cols .. (bottom - nn + 1) * cols]);
-        @memset(self.cells[cy * cols .. (cy + nn) * cols], .{});
+        @memset(self.cells[cy * cols .. (cy + nn) * cols], self.blank());
     }
 
     fn deleteLines(self: *Screen, count: u16) void {
@@ -618,7 +626,7 @@ pub const Screen = struct {
         const bottom = @as(usize, self.scroll_bottom);
         const nn = @as(usize, n);
         @memmove(self.cells[cy * cols .. (bottom - nn + 1) * cols], self.cells[(cy + nn) * cols .. (bottom + 1) * cols]);
-        @memset(self.cells[(bottom - nn + 1) * cols .. (bottom + 1) * cols], .{});
+        @memset(self.cells[(bottom - nn + 1) * cols .. (bottom + 1) * cols], self.blank());
     }
 
     fn cup(self: *Screen, row: u16, col: u16) void {

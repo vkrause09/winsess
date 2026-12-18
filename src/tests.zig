@@ -3,6 +3,7 @@ const vt = @import("vt.zig");
 const layout = @import("layout.zig");
 const config = @import("config.zig");
 const session = @import("session.zig");
+const winapi = @import("winapi.zig");
 
 fn newScreen(cols: u16, rows: u16) !vt.Screen {
     return vt.Screen.init(std.testing.allocator, cols, rows);
@@ -144,6 +145,35 @@ test "insert/delete chars and lines" {
     scr2.feed("\x1b[M"); // delete line at row 1
     try std.testing.expectEqual(@as(u21, ' '), scr2.cells[0].ch);
     try std.testing.expectEqual(@as(u21, 'B'), scr2.cells[1 * 5].ch);
+}
+
+test "erase operations fill with current background color (BCE)" {
+    var scr = try newScreen(10, 2);
+    defer scr.deinit();
+    scr.feed("\x1b[48;2;8;8;8mABCDE");
+    scr.feed("\x1b[2;1H\x1b[K"); // EL 0 to end of line
+    try std.testing.expectEqual(@as(u8, 8), scr.cells[10].bg.rgb.r);
+    try std.testing.expectEqual(@as(u8, 8), scr.cells[19].bg.rgb.r);
+
+    scr.feed("\x1b[1;2H\x1b[3X"); // ECH 3
+    var x: usize = 1;
+    while (x < 4) : (x += 1) {
+        try std.testing.expectEqual(@as(u8, 8), scr.cells[x].bg.rgb.r);
+    }
+
+    scr.feed("\x1b[2J"); // ED 2
+    try std.testing.expectEqual(@as(u8, 8), scr.cells[0].bg.rgb.r);
+    try std.testing.expectEqual(@as(u8, 8), scr.cells[19].bg.rgb.r);
+
+    // Reset SGR restores default-background erase.
+    scr.feed("\x1b[0m\x1b[2J");
+    try std.testing.expect(scr.cells[0].bg == .default);
+
+    // Scroll/insert blank lines also use the active background.
+    var scr2 = try newScreen(4, 2);
+    defer scr2.deinit();
+    scr2.feed("\x1b[48;5;4m\x1b[1S");
+    try std.testing.expectEqual(@as(u8, 4), scr2.cells[1 * 4].bg.index);
 }
 
 test "erase from continuation clears wide base" {
@@ -358,4 +388,36 @@ test "layout clamps tiny panes" {
         // Interiors clamp to at least 1x1 even when the border does not fit.
         try std.testing.expect(e.rect.w >= 1 and e.rect.h >= 1);
     }
+}
+
+test "bracketed paste mode (DECSET 2004) is tracked" {
+    var scr = try newScreen(10, 2);
+    defer scr.deinit();
+    try std.testing.expect(!scr.bracketed_paste);
+    scr.feed("\x1b[?2004h");
+    try std.testing.expect(scr.bracketed_paste);
+    scr.feed("\x1b[?2004l");
+    try std.testing.expect(!scr.bracketed_paste);
+}
+
+test "paste burst detection requires multiple key-down events" {
+    var recs: [4]winapi.INPUT_RECORD = undefined;
+    for (&recs) |*r| r.* = std.mem.zeroes(winapi.INPUT_RECORD);
+
+    // One key press (down + up) is typing, not a paste.
+    recs[0].EventType = winapi.KEY_EVENT;
+    recs[0].Event.KeyEvent.bKeyDown = winapi.TRUE;
+    recs[1].EventType = winapi.KEY_EVENT;
+    recs[1].Event.KeyEvent.bKeyDown = winapi.FALSE;
+    try std.testing.expect(!session.isPasteBurst(&recs));
+
+    // Two key-downs in one read indicate a paste burst.
+    recs[2].EventType = winapi.KEY_EVENT;
+    recs[2].Event.KeyEvent.bKeyDown = winapi.TRUE;
+    try std.testing.expect(session.isPasteBurst(recs[0..3]));
+
+    // Non-key records alone are never a paste.
+    var mouse: [1]winapi.INPUT_RECORD = [_]winapi.INPUT_RECORD{std.mem.zeroes(winapi.INPUT_RECORD)};
+    mouse[0].EventType = winapi.MOUSE_EVENT;
+    try std.testing.expect(!session.isPasteBurst(&mouse));
 }
